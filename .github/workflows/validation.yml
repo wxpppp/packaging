@@ -1,0 +1,160 @@
+name: Validation
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/validation.yml
+      - tasks/validation.py
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  prepare:
+    name: Build validation tools
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout packaging PR branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: loongarch64-abi-lsx-checks
+          path: validation-sources/packaging
+          persist-credentials: false
+
+      - name: Checkout upstream auditwheel
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: pypa/auditwheel
+          ref: main
+          fetch-depth: 0
+          path: validation-sources/auditwheel
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Build wheels and patch pip
+        run: |
+          python -m pip install --upgrade build wheel
+          mkdir -p validation-bundle/wheels
+          python -m build --wheel validation-sources/auditwheel --outdir validation-bundle/wheels
+          python -m build --wheel validation-sources/packaging --outdir validation-bundle/wheels
+          python -m pip download --only-binary=:all: --no-deps \
+            --dest validation-bundle/wheels pip setuptools wheel pyelftools
+          python tasks/validation.py prepare validation-bundle
+          cp -R validation-sources/auditwheel/tests/integration/testsimple validation-bundle/testsimple
+          {
+            printf 'packaging: '
+            git -C validation-sources/packaging rev-parse HEAD
+            printf 'auditwheel: '
+            git -C validation-sources/auditwheel rev-parse HEAD
+          }
+
+      - name: Upload validation tools
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: loongarch64-validation-tools
+          path: validation-bundle/
+          retention-days: 14
+
+  validate:
+    name: ${{ matrix.policy }}
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - policy: manylinux_2_38_loongarch64
+            image: ghcr.io/loong64/manylinux_2_38_loongarch64@sha256:a8c42d8640be0bce52a60da3bca69efa0801c5c854d5273944936747d3686230
+          - policy: musllinux_1_2_loongarch64
+            image: ghcr.io/loong64/musllinux_1_2_loongarch64@sha256:a72f365314dfb77b078cd430b15ad08fd509a8d254362a59bdd17d9ad28975ca
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download validation tools
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: loongarch64-validation-tools
+          path: validation-bundle
+
+      - name: Setup QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+        with:
+          platforms: loong64
+
+      - name: Repair wheel and install with patched pip
+        env:
+          IMAGE: ${{ matrix.image }}
+          POLICY: ${{ matrix.policy }}
+        run: |
+          set -o pipefail
+          mkdir -p validation-results
+          docker run --rm -i --platform linux/loong64 \
+            -e QEMU_CPU=la464 \
+            -v "$PWD:/src:ro" \
+            -v "$PWD/validation-results:/results" \
+            "$IMAGE" bash -s -- "$POLICY" <<'BASH' 2>&1 | tee validation-results/validation.log
+          set -euxo pipefail
+          policy=$1
+          cat /etc/os-release
+          uname -m
+          mkdir -p /validation
+          /opt/python/cp312-cp312/bin/python -m venv /validation/venv
+          export PATH="/validation/venv/bin:$PATH"
+          python -m pip install --no-index --find-links /src/validation-bundle/wheels \
+            /src/validation-bundle/wheels/*.whl
+          python -m pip list
+
+          python -m pip debug --verbose
+          cp -R /src/validation-bundle/testsimple /results/testsimple
+          cd /results/testsimple
+          python setup.py bdist_wheel
+          python -m auditwheel show dist/*.whl
+          python -m auditwheel repair --plat "$policy" -w /results/wheelhouse dist/*.whl
+          python -m auditwheel show /results/wheelhouse/*.whl
+          cd /results
+          unset LD_LIBRARY_PATH
+
+          python /src/tasks/validation.py verify "$policy"
+          BASH
+
+      - name: Upload validation results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: loongarch64-${{ matrix.policy }}
+          path: validation-results/
+          retention-days: 14
+
+      - name: Summarize results
+        if: always()
+        env:
+          POLICY: ${{ matrix.policy }}
+        run: |
+          {
+            printf '### %s\n\n' "$POLICY"
+            printf 'QEMU user-mode validation.\n\n'
+            printf '```text\n'
+            if [ -f validation-results/result.json ]; then
+              cat validation-results/result.json
+            else
+              printf 'Validation did not complete; see logs.\n'
+            fi
+            printf '\n```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
